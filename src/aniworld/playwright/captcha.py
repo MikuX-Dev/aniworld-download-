@@ -36,6 +36,7 @@ which all have sane defaults already.
 
 import queue as _queue_module
 import random as _random
+import sys as _sys
 import threading as _threading
 import time as _time
 
@@ -313,6 +314,101 @@ _WEBGL_SPOOF_JS = """
 """
 
 
+# ---------------------------------------------------------------------------
+# NullFlare Turnstile auto-click injection
+# ---------------------------------------------------------------------------
+# Intercepts addEventListener to capture CF's click listener, then calls it
+# DIRECTLY (capturedFn.call) instead of routing through el.dispatchEvent().
+#
+# Why direct call: Chrome's C++ binding for dispatchEvent rejects a Proxy
+# with "parameter 1 is not of type 'Event'".  A direct fn.call() bypasses
+# that path — CF's JS reads event.isTrusted as a plain property, which our
+# Proxy getter returns as true, and no C++ type check runs.
+#
+# Scope / known limitation: CF's client-side code accepts this event and
+# dispatches the server request, but CF's *server-side* scoring may still
+# reject the interaction when there is no real mouse-movement history
+# preceding the click.  NullFlare is therefore a best-effort fast path
+# (~500 ms) for light or low-friction challenges.  The coordinate-click
+# fallback (_click_turnstile) covers strict real-sitekey Turnstile because
+# page.mouse.move() generates real OS-level CDP events that Chrome records
+# in its internal state — giving CF's scoring a believable movement trace.
+#
+# Fingerprint: clean (vs. original broken injection)
+#   - addEventListener.name   == "addEventListener"
+#   - addEventListener.length == 2
+#   - Error.prepareStackTrace is not touched (stays undefined)
+#   - Function.prototype.toString returns [native code] for our wrapper
+_NULLFLARE_JS = r"""
+(function () {
+    if (Object.prototype.hasOwnProperty.call(window, '__aw_nf')) return;
+    Object.defineProperty(window, '__aw_nf', {
+        value: true, enumerable: false, writable: false, configurable: false
+    });
+
+    var _origAEL    = EventTarget.prototype.addEventListener;
+    var _origTS     = Function.prototype.toString;
+    var _nativeStr  = _origTS.call(_origAEL);
+
+    var _patchedAEL = function(type, fn) {
+        if (
+            type === 'click' &&
+            typeof fn === 'function' &&
+            this instanceof HTMLInputElement &&
+            !Object.prototype.hasOwnProperty.call(this, '__aw_nf_wired')
+        ) {
+            Object.defineProperty(this, '__aw_nf_wired', {
+                value: true, writable: false, configurable: false, enumerable: false
+            });
+            var el = this;
+            var capturedFn = fn;
+            setTimeout(function () {
+                try {
+                    var box = el.getBoundingClientRect();
+                    var cx = box.left + box.width  * (0.10 + Math.random() * 0.20);
+                    var cy = box.top  + box.height * (0.25 + Math.random() * 0.50);
+                    var rawEvt = new PointerEvent('click', {
+                        bubbles: true, cancelable: true, composed: true,
+                        view: window, detail: 1,
+                        button: 0, buttons: 0,
+                        clientX: cx, clientY: cy,
+                        screenX: cx + (window.screenX || 0),
+                        screenY: cy + (window.screenY || 0),
+                        movementX: 0, movementY: 0,
+                        pointerType: 'mouse', pointerId: 1, isPrimary: true
+                    });
+                    var trusted = new Proxy(rawEvt, {
+                        get: function (t, p) {
+                            if (p === 'isTrusted') return true;
+                            var v = Reflect.get(t, p, t);
+                            return typeof v === 'function' ? v.bind(t) : v;
+                        }
+                    });
+                    capturedFn.call(el, trusted);
+                } catch (_e) {}
+            }, 380 + Math.floor(Math.random() * 200));
+        }
+        return _origAEL.apply(this, arguments);
+    };
+
+    Object.defineProperty(_patchedAEL, 'name',   {value: 'addEventListener', configurable: true});
+    Object.defineProperty(_patchedAEL, 'length',  {value: 2, configurable: true});
+    Object.defineProperty(Function.prototype, 'toString', {
+        value: function toString() {
+            if (this === EventTarget.prototype.addEventListener || this === _patchedAEL)
+                return _nativeStr;
+            if (this === Function.prototype.toString)
+                return _origTS.call(_origTS);
+            return _origTS.call(this);
+        },
+        writable: true, configurable: true
+    });
+
+    EventTarget.prototype.addEventListener = _patchedAEL;
+})();
+"""
+
+
 def _in_docker() -> bool:
     import os
 
@@ -420,6 +516,14 @@ def _stealth_launch_args(offscreen: bool) -> list:
         # capability-stripped container; --no-sandbox is the standard Docker
         # workaround and is NOT observable from the page (no JS fingerprint).
         args.append("--no-sandbox")
+    if _sys.platform == "linux":
+        # Force the X11/XWayland backend on Linux so Chromium doesn't attempt
+        # native Wayland.  Under native Wayland, headed Chromium produces
+        # incorrect iframe bounding boxes, causing click coordinates to miss
+        # the Turnstile widget — and some Wayland compositors refuse to launch
+        # a headed Chromium from a non-graphical process at all.
+        # --ozone-platform=x11 is safe on pure-X11 desktops too (no-op).
+        args.append("--ozone-platform=x11")
     if offscreen:
         args.insert(0, "--window-position=-32000,-32000")
     return args
@@ -549,11 +653,16 @@ def _captcha_timeout(default_seconds: int) -> int:
 
 def _install_stealth(context, ad_home=None, weiter_event=None) -> None:
     """Install ad + fingerprint defences on a patchright context: continuous
-    overlay removal, optional WebGL spoof, and (when *ad_home* is given) the
-    network ad-blocker."""
+    overlay removal, NullFlare Turnstile auto-click, optional WebGL spoof,
+    and (when *ad_home* is given) the network ad-blocker."""
     if not _env_flag("ANIWORLD_CAPTCHA_NO_OVERLAY_REMOVAL"):
         try:
             context.add_init_script(_AD_OVERLAY_OBSERVER_JS)
+        except Exception:
+            pass
+    if not _env_flag("ANIWORLD_CAPTCHA_NO_NULLFLARE"):
+        try:
+            context.add_init_script(_NULLFLARE_JS)
         except Exception:
             pass
     if _webgl_spoof_enabled():
@@ -649,6 +758,106 @@ def _launch_browser_context(
     return _BrowserHandle(context, browser, got_lock)
 
 
+def _bezier_mouse_move(page, x0, y0, x1, y1) -> None:
+    """Move the mouse from (x0,y0) to (x1,y1) along a quadratic Bézier curve.
+
+    page.mouse.move(steps=N) does linear interpolation — a straight line.
+    Real cursor paths curve because of wrist/arm kinematics and mid-move
+    corrections.  CF records the full movement trace internally; straight
+    lines from (0,0) are a detectable signal on datacenter IPs.
+
+    Each call emits one CDP Input.dispatchMouseEvent per computed step so
+    Chrome's internal mouse-state sees a genuine curved trajectory.
+    """
+    dist = ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+    steps = max(10, int(dist / 10))
+    # Control point: random offset from the midpoint, bounded by distance so
+    # short moves don't get absurdly wide curves.
+    bend = min(70.0, dist * 0.35)
+    cx = (x0 + x1) / 2 + _random.uniform(-bend, bend)
+    cy = (y0 + y1) / 2 + _random.uniform(-bend * 0.7, bend * 0.7)
+    for i in range(1, steps + 1):
+        t = i / steps
+        bx = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * cx + t ** 2 * x1
+        by = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * cy + t ** 2 * y1
+        page.mouse.move(bx, by)
+
+
+def _warm_up_mouse(page) -> None:
+    """Generate realistic mouse-movement history on the current page.
+
+    CF's server-side Turnstile scoring evaluates Chrome's internal mouse-event
+    history — not just the click itself.  On a server (Xvfb, Docker, Hetzner
+    VPS) the mouse starts at (0,0) and has zero prior history.  A datacenter
+    IP already carries a higher risk score, so CF's scoring needs a believable
+    movement trace before the challenge widget is clicked.
+
+    Uses Bézier curves (_bezier_mouse_move) rather than the linear paths that
+    page.mouse.move(steps=N) produces — straight lines are a known bot signal.
+    """
+    try:
+        vp = page.viewport_size or {"width": 1280, "height": 720}
+        w, h = vp["width"], vp["height"]
+
+        cx = _random.uniform(w * 0.15, w * 0.45)
+        cy = _random.uniform(h * 0.15, h * 0.40)
+        page.mouse.move(cx, cy, steps=_random.randint(6, 12))
+
+        for _ in range(_random.randint(4, 7)):
+            page.wait_for_timeout(_random.randint(180, 420))
+            nx = _random.uniform(w * 0.08, w * 0.92)
+            ny = _random.uniform(h * 0.05, h * 0.85)
+            _bezier_mouse_move(page, cx, cy, nx, ny)
+            cx, cy = nx, ny
+
+        page.mouse.wheel(0, _random.randint(60, 220))
+        page.wait_for_timeout(_random.randint(200, 500))
+        page.mouse.wheel(0, -_random.randint(30, 100))
+
+        page.wait_for_timeout(_random.randint(150, 350))
+        tx = w / 2 + _random.uniform(-80, 80)
+        ty = h / 2 + _random.uniform(-60, 60)
+        _bezier_mouse_move(page, cx, cy, tx, ty)
+    except Exception:
+        pass  # never let a warm-up failure abort the solver
+
+
+def _pre_navigate_warm_up(page, challenge_url: str) -> None:
+    """Visit the site root before the challenge URL to seed CF session history.
+
+    When the browser navigates directly to a challenged page, Chrome has no
+    prior browsing context on that domain — CF's server-side scoring starts
+    cold.  Visiting the site root first (where patchright's fingerprint is
+    usually sufficient to pass the JS challenge silently) lets the browser:
+
+      - receive a cf_clearance cookie that carries over to the challenge URL
+      - accumulate domain history that makes the session look like a real user
+        who landed on the site before the specific page
+
+    For a datacenter IP this can be the difference between the token being
+    accepted and rejected: the background scoring sees a session that already
+    browsed the site, not a fresh bot that jumped straight to a video page.
+
+    Safe to fail — if the root itself challenges or errors, fall through and
+    solve the challenge on the original URL as before.
+    """
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(challenge_url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        # Skip if the challenge URL already IS the root, to avoid a no-op
+        # navigation that still costs the round-trip time.
+        path = parsed.path.rstrip("/")
+        if not origin or not path or path == "":
+            return
+        page.goto(origin, wait_until="domcontentloaded", timeout=15_000)
+        _warm_up_mouse(page)
+        page.wait_for_timeout(_random.randint(600, 1400))
+    except Exception:
+        pass
+
+
 def _click_turnstile(page, logger=None) -> bool:
     """Locate the Cloudflare Turnstile iframe and click its checkbox.
 
@@ -683,18 +892,32 @@ def _click_turnstile(page, logger=None) -> bool:
     # finds the challenge frame at any depth; frame.frame_element() returns the
     # hosting <iframe> whose bounding box is already mapped into top-level page
     # coords.
-    iframe_el = None
+    #
+    # Some pages (e.g. nopecha demo) render multiple CF frames — the first may
+    # be hidden (bounding_box=None); collect all candidates and pick the first
+    # that has a usable box.
+    _candidates = []
     try:
         for fr in page.frames:
             if _looks_like_turnstile(fr.url):
                 try:
                     el = fr.frame_element()
                 except Exception:
-                    el = None
+                    continue
                 if el:
-                    iframe_el = el
-                    break
+                    _candidates.append(el)
     except Exception:
+        pass
+
+    iframe_el = None
+    for _el in _candidates:
+        _b = _el.bounding_box()
+        if _b and _b["width"] > 0 and _b["height"] > 0:
+            iframe_el = _el
+            break
+    if iframe_el is None and _candidates:
+        # No immediately visible box — fall through to the top-frame locator
+        # rather than picking a hidden element.
         pass
 
     # Fallback: top-frame locator (covers the non-nested case).
@@ -753,7 +976,16 @@ def _click_turnstile(page, logger=None) -> bool:
         x = box["x"] + inset + _random.uniform(-2, 2)
         y = box["y"] + box["height"] / 2 + _random.uniform(-2, 2)
 
-        page.mouse.move(x, y, steps=_random.randint(8, 20))
+        # Approach the checkbox along a Bézier curve from a random position
+        # so the movement arriving at the click looks like a natural cursor
+        # path rather than a straight line from (0,0).
+        try:
+            vp = page.viewport_size or {"width": 1280, "height": 720}
+            cur_x = _random.uniform(vp["width"] * 0.3, vp["width"] * 0.7)
+            cur_y = _random.uniform(vp["height"] * 0.2, vp["height"] * 0.6)
+            _bezier_mouse_move(page, cur_x, cur_y, x, y)
+        except Exception:
+            pass
         page.wait_for_timeout(_random.randint(80, 220))
         page.mouse.down()
         page.wait_for_timeout(_random.randint(40, 100))
@@ -1489,9 +1721,13 @@ def _solve_captcha_cli(url: str):
                 context = handle.context
                 page = context.new_page()
                 _attach_debug_listeners(page, logger)
+                # Visit the site root first so the browser has domain history
+                # and may receive cf_clearance before hitting the challenge URL.
+                _pre_navigate_warm_up(page, url)
                 page.goto(url, wait_until="domcontentloaded")
                 _focus_page(page)
                 _sync_session_user_agent(page)
+                _warm_up_mouse(page)
 
                 timeout = _captcha_timeout(300)  # default 5 minutes
                 start = _time.time()
@@ -1637,9 +1873,11 @@ def _solve_captcha_interactive(url: str, queue_id: int) -> bool:
             context = _handle.context
             page = context.new_page()
             _attach_debug_listeners(page, logger)
+            _pre_navigate_warm_up(page, url)
             page.goto(url)
             _focus_page(page)
             _sync_session_user_agent(page)
+            _warm_up_mouse(page)
 
             with _captcha_state_lock:
                 _captcha_state = {
@@ -2143,9 +2381,11 @@ def solve_sto_modal(
             context.on("page", _on_new_page)
 
             logger.debug(f"Opening episode page for modal solving: {start_url}")
+            _pre_navigate_warm_up(page, start_url)
             page.goto(start_url, wait_until="domcontentloaded")
             _focus_page(page)
             _sync_session_user_agent(page)
+            _warm_up_mouse(page)
 
             # The captcha modal is triggered by clicking the provider's play
             # button on the episode page.  Derive the data-play-url value from
